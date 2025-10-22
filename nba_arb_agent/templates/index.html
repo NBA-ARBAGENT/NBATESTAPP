@@ -1,0 +1,187 @@
+
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>NBA Props Discrepancy Agent</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="container">
+    <h1>NBA Props Discrepancy Agent</h1>
+    <p>PrizePicks · Underdog · Pick6 · DFS Army — updates every 60s — America/Chicago</p>
+
+    <div class="filters">
+      <input id="f-player" placeholder="Filter by player (e.g., Embiid)" />
+      <input id="f-team" placeholder="Team abbr (e.g., PHI)" />
+      <select id="f-market">
+        <option value="">All markets</option>
+        <option>PTS</option><option>REB</option><option>AST</option>
+        <option>PRA</option><option>P+R</option><option>PA</option><option>A+R</option>
+      </select>
+      <select id="f-source">
+        <option value="">All sources</option>
+        <option>PrizePicks</option><option>Underdog</option><option>Pick6</option><option>DFS Army</option>
+      </select>
+      <button id="apply">Apply</button>
+      <button id="clear">Clear</button>
+    </div>
+
+    <div id="last-update">Loading…</div>
+    <table id="disc-table">
+      <thead>
+        <tr>
+          <th>Player</th>
+          <th>Team</th>
+          <th>Market</th>
+          <th>Game (UTC)</th>
+          <th>Source</th>
+          <th>Line</th>
+          <th>Median</th>
+          <th>% Diff</th>
+          <th>Stake</th>
+          <th>Flag (per-market)</th>
+          <th>Chart</th>
+        </tr>
+      </thead>
+      <tbody id="disc-body"></tbody>
+    </table>
+    <p class="legend">
+      <span class="box red"></span> &lt;3%
+      <span class="box yellow"></span> 3–5%
+      <span class="box lightgreen"></span> 5–8%
+      <span class="box green"></span> &gt;8%
+    </p>
+  </div>
+
+  <div id="modal" class="modal hidden">
+    <div class="modal-body">
+      <div class="modal-header">
+        <span id="modal-title">History</span>
+        <button id="modal-close">×</button>
+      </div>
+      <canvas id="chart" width="900" height="240"></canvas>
+      <p id="chart-note" class="note"></p>
+    </div>
+  </div>
+
+<script>
+function paramsFromUI(){
+  const player = document.getElementById('f-player').value.trim();
+  const team = document.getElementById('f-team').value.trim();
+  const market = document.getElementById('f-market').value.trim();
+  const source = document.getElementById('f-source').value.trim();
+  const p = new URLSearchParams();
+  if (player) p.set('player', player);
+  if (team) p.set('team', team);
+  if (market) p.set('market', market);
+  if (source) p.set('source', source);
+  return p.toString();
+}
+
+async function loadData(){
+  const qs = paramsFromUI();
+  const res = await fetch('/api/discrepancies' + (qs ? ('?' + qs) : ''));
+  const data = await res.json();
+  const tbody = document.getElementById('disc-body');
+  tbody.innerHTML = '';
+  for (const d of data.discrepancies){
+    const tr = document.createElement('tr');
+    tr.style.backgroundColor = d.row_color || '#fff';
+    const stake = d.stake_amount ? `${d.stake_mode}: $${d.stake_amount} (${d.stake_note})` : '';
+    tr.innerHTML = `
+      <td>${d.player_name}</td>
+      <td>${d.team || ''}</td>
+      <td>${d.market_type}</td>
+      <td>${d.game_time_utc || ''}</td>
+      <td>${d.source}</td>
+      <td>${d.line}</td>
+      <td>${d.median_line}</td>
+      <td>${d.pct_diff}%</td>
+      <td>${stake}</td>
+      <td>${d.flagged ? '✅' : ''} <span class="mini">thr ${d.threshold_used || ''}%</span></td>
+      <td><button class="chart-btn" data-player="${d.player_name}" data-market="${d.market_type}">view</button></td>
+    `;
+    tbody.appendChild(tr);
+  }
+  const ts = data.last_update_epoch ? new Date(data.last_update_epoch*1000).toLocaleString() : '—';
+  document.getElementById('last-update').innerText = 'Last update: ' + ts;
+  addChartHandlers();
+}
+
+function addChartHandlers(){
+  document.querySelectorAll('.chart-btn').forEach(btn => {
+    btn.onclick = async () => {
+      const player = btn.getAttribute('data-player');
+      const market = btn.getAttribute('data-market');
+      document.getElementById('modal-title').innerText = `${player} — ${market} (history)`;
+      const res = await fetch('/api/history?player=' + encodeURIComponent(player) + '&market=' + encodeURIComponent(market) + '&limit=200');
+      const rows = await res.json();
+      drawChart(rows);
+      document.getElementById('modal').classList.remove('hidden');
+    };
+  });
+}
+
+function drawChart(rows){
+  const c = document.getElementById('chart');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0,0,c.width,c.height);
+  if (!rows || rows.length === 0){ return; }
+
+  const times = rows.map(r => r.ts);
+  const lines = rows.map(r => r.line);
+  const medians = rows.map(r => r.median);
+
+  const minVal = Math.min(...lines, ...medians);
+  const maxVal = Math.max(...lines, ...medians);
+  const pad = (maxVal - minVal) * 0.1 || 1;
+  const yMin = minVal - pad;
+  const yMax = maxVal + pad;
+
+  function x(i){ return 40 + (i/(rows.length-1)) * (c.width-60); }
+  function y(v){ return c.height-30 - ((v - yMin)/(yMax - yMin)) * (c.height-60); }
+
+  // Axes
+  ctx.strokeStyle = '#888'; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(40,10); ctx.lineTo(40,c.height-30); ctx.lineTo(c.width-20,c.height-30); ctx.stroke();
+
+  // Median series (gray)
+  ctx.strokeStyle = '#555'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x(0), y(medians[0]));
+  for (let i=1;i<rows.length;i++){ ctx.lineTo(x(i), y(medians[i])); }
+  ctx.stroke();
+
+  // Line series (blue)
+  ctx.strokeStyle = '#0066cc'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(x(0), y(lines[0]));
+  for (let i=1;i<rows.length;i++){ ctx.lineTo(x(i), y(lines[i])); }
+  ctx.stroke();
+
+  ctx.fillStyle = '#333';
+  ctx.fillText('line', 60, 20);
+  ctx.fillText('median', 110, 20);
+
+  const note = document.getElementById('chart-note');
+  note.textContent = 'Sparkline: blue=line, gray=median (last ' + rows.length + ' points)';
+}
+
+// modal controls
+document.getElementById('modal-close').onclick = () => document.getElementById('modal').classList.add('hidden');
+document.getElementById('modal').onclick = (e) => { if(e.target.id === 'modal'){ document.getElementById('modal').classList.add('hidden'); } };
+
+document.getElementById('apply').onclick = loadData;
+document.getElementById('clear').onclick = () => {
+  document.getElementById('f-player').value = '';
+  document.getElementById('f-team').value = '';
+  document.getElementById('f-market').value = '';
+  document.getElementById('f-source').value = '';
+  loadData();
+};
+
+setInterval(loadData, 10000);
+loadData();
+</script>
+</body>
+</html>
